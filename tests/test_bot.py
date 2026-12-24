@@ -171,17 +171,40 @@ class BotAppTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Исполнитель - Название", tg.messages[-1][2])
         self.assertIn(100, app._pending)
 
-    async def test_scan_spawned_after_delay(self):
+    async def test_scan_and_notification_after_delay(self):
         tg = FakeTelegram()
         app = BotApp(tg, make_settings(navidrome_scan_enabled=True, navidrome_scan_delay=0))
         update = make_update(audio=AUDIO, caption="Artist - Title")
         with (
             patch("main.upload_track", new=AsyncMock()),
+            patch("main.get_scan_status", new=AsyncMock(return_value={"lastScan": "old"})),
             patch("main.trigger_scan", new=AsyncMock()) as scan,
+            patch("main.wait_scan_complete", new=AsyncMock()) as wait_scan,
+            patch("main.wait_for_track", new=AsyncMock(return_value=True)) as wait_track,
         ):
             await app._handle_update(update)
             await asyncio.gather(*app._tasks)
         scan.assert_awaited_once()
+        wait_scan.assert_awaited_once()
+        wait_track.assert_awaited_once()
+        self.assertEqual(wait_track.await_args.args[1], "Artist - Title.mp3")
+        self.assertIn("Трек загружен в Navidrome", tg.messages[-1][2])
+        self.assertIn("Artist - Title.mp3", tg.messages[-1][2])
+
+    async def test_notification_when_track_not_found(self):
+        tg = FakeTelegram()
+        app = BotApp(tg, make_settings(navidrome_scan_enabled=True, navidrome_scan_delay=0))
+        update = make_update(audio=AUDIO, caption="Artist - Title")
+        with (
+            patch("main.upload_track", new=AsyncMock()),
+            patch("main.get_scan_status", new=AsyncMock(return_value={"lastScan": "old"})),
+            patch("main.trigger_scan", new=AsyncMock()),
+            patch("main.wait_scan_complete", new=AsyncMock()),
+            patch("main.wait_for_track", new=AsyncMock(return_value=False)),
+        ):
+            await app._handle_update(update)
+            await asyncio.gather(*app._tasks)
+        self.assertIn("не нашёлся", tg.messages[-1][2])
 
 
 if __name__ == "__main__":

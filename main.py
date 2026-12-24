@@ -26,7 +26,13 @@ from naming import (
     build_track_name,
     is_mp3_audio,
 )
-from navidrome import NavidromeScanError, trigger_scan
+from navidrome import (
+    NavidromeScanError,
+    get_scan_status,
+    trigger_scan,
+    wait_for_track,
+    wait_scan_complete,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -150,20 +156,54 @@ def _command(text: str) -> str | None:
 
 
 async def _delayed_scan(
-    tg: TelegramClient, settings: Settings, chat_id: int, remote_name: str
+    tg: TelegramClient,
+    settings: Settings,
+    chat_id: int,
+    status_id: int,
+    remote_name: str,
+    size: int,
 ) -> None:
     delay = settings.navidrome_scan_delay
     if delay > 0:
         await asyncio.sleep(delay)
     try:
+        before = await get_scan_status(settings)
         await trigger_scan(settings)
+        await wait_scan_complete(settings, before.get("lastScan"))
+        found = await wait_for_track(settings, remote_name)
     except NavidromeScanError as exc:
-        logger.warning("Рескан не запущен: %s", exc)
+        logger.warning("Рескан/проверка Navidrome не удались: %s", exc)
+        await tg.edit_message(
+            chat_id,
+            status_id,
+            f"✅ Загружено: {remote_name} ({_format_size(size)})\n"
+            f"⚠️ Не удалось проверить появление в Navidrome: {exc}",
+        )
         await tg.send_message(
-            chat_id, f"⚠️ «{remote_name}» загружен, но рескан Navidrome не запустился: {exc}"
+            chat_id,
+            f"⚠️ «{remote_name}» загружен на FTP, но проверить его в Navidrome не вышло: {exc}",
         )
         return
-    await tg.send_message(chat_id, f"Navidrome: скан библиотеки запущен ({remote_name}).")
+
+    if found:
+        await tg.edit_message(
+            chat_id,
+            status_id,
+            f"✅ Загружено: {remote_name} ({_format_size(size)})\n"
+            "🎵 Трек появился в Navidrome.",
+        )
+        await tg.send_message(chat_id, f"🎵 Трек загружен в Navidrome: {remote_name}")
+    else:
+        await tg.edit_message(
+            chat_id,
+            status_id,
+            f"✅ Загружено: {remote_name} ({_format_size(size)})\n"
+            "⚠️ Скан прошёл, но трек в Navidrome не нашёлся.",
+        )
+        await tg.send_message(
+            chat_id,
+            f"⚠️ «{remote_name}» загружен на FTP, но в Navidrome после скана не нашёлся.",
+        )
 
 
 @dataclass
@@ -194,18 +234,20 @@ class BotApp:
     async def _after_upload(
         self, chat_id: int, status_id: int, remote_name: str, size: int
     ) -> None:
-        await self.tg.edit_message(
-            chat_id, status_id, f"✅ Загружено: {remote_name} ({_format_size(size)})"
-        )
         if not self.settings.navidrome_scan_enabled:
-            return
-        if self.settings.navidrome_scan_delay > 0:
-            await self.tg.send_message(
-                chat_id,
-                f"Navidrome: скан запущу через {self.settings.navidrome_scan_delay} с "
-                "(чтобы rclone увидел новый файл).",
+            await self.tg.edit_message(
+                chat_id, status_id, f"✅ Загружено: {remote_name} ({_format_size(size)})"
             )
-        self._spawn(_delayed_scan(self.tg, self.settings, chat_id, remote_name))
+            return
+        await self.tg.edit_message(
+            chat_id,
+            status_id,
+            f"✅ Загружено: {remote_name} ({_format_size(size)})\n"
+            "⏳ Жду появления в Navidrome…",
+        )
+        self._spawn(
+            _delayed_scan(self.tg, self.settings, chat_id, status_id, remote_name, size)
+        )
 
     async def _download_and_upload(
         self, chat_id: int, status_id: int, file_id: str, remote_name: str
