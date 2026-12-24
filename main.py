@@ -29,9 +29,6 @@ HELP_TEXT = (
     "Пример подписи: Artist - Track Name"
 )
 
-BOT_COMMANDS = ("/start", "/help", "/id")
-
-
 class TelegramError(RuntimeError):
     """Ошибка Telegram Bot API."""
 
@@ -50,10 +47,12 @@ class TelegramClient:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def call(self, method: str, *, timeout: httpx.Timeout | None = None, **params: Any) -> Any:
+    async def call(
+        self, method: str, *, request_timeout: httpx.Timeout | None = None, **params: Any
+    ) -> Any:
         try:
             response = await self._client.post(
-                f"/bot{self._token}/{method}", json=params, timeout=timeout
+                f"/bot{self._token}/{method}", json=params, timeout=request_timeout
             )
             response.raise_for_status()
             data = response.json()
@@ -69,7 +68,7 @@ class TelegramClient:
         params: dict[str, Any] = {"timeout": 50, "allowed_updates": ["message"]}
         if offset is not None:
             params["offset"] = offset
-        result = await self.call("getUpdates", timeout=self._poll_timeout, **params)
+        result = await self.call("getUpdates", request_timeout=self._poll_timeout, **params)
         return result or []
 
     async def send_message(self, chat_id: int, text: str) -> int:
