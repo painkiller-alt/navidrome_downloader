@@ -1,0 +1,19 @@
+[Unit]
+Description=Navidrome Downloader Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=navidrome-bot
+Group=navidrome-bot
+WorkingDirectory=/opt/navidrome_downloader
+EnvironmentFile=/opt/navidrome_downloader/.env
+ExecStart=/opt/navidrome_downloader/.venv/bin/python /opt/navidrome_downloader/main.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
