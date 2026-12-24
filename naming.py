@@ -53,22 +53,30 @@ def build_track_name(caption: str | None, file_name: str | None) -> str:
             continue
 
         artist, title = text.split(_NO_ARTIST_TITLE_SPLIT, 1)
-        artist = _clean_part(artist)
-        title = _clean_part(title)
-        if not artist or not title:
+        try:
+            return build_from_artist_title(artist, title)
+        except InvalidTrackName:
             continue
-
-        stem = f"{artist} - {title}"
-        if len(stem) > MAX_STEM_LENGTH:
-            stem = stem[:MAX_STEM_LENGTH].rstrip(" .")
-        if not stem:
-            continue
-        return stem + ".mp3"
 
     raise InvalidTrackName(
         "Не получилось имя вида «Исполнитель - Название». "
-        "Пришли трек с подписью «Исполнитель - Название» или переименуй файл так же."
+        "Напиши его сообщением в формате: Исполнитель - Название."
     )
+
+
+def build_from_artist_title(artist: str, title: str) -> str:
+    """Собирает нормализованное имя файла из отдельных частей."""
+    artist_clean = _clean_part(artist or "")
+    title_clean = _clean_part(title or "")
+    if not artist_clean or not title_clean:
+        raise InvalidTrackName("Пустой исполнитель или название")
+
+    stem = f"{artist_clean} - {title_clean}"
+    if len(stem) > MAX_STEM_LENGTH:
+        stem = stem[:MAX_STEM_LENGTH].rstrip(" .")
+    if not stem:
+        raise InvalidTrackName("Пустое имя файла")
+    return stem + ".mp3"
 
 
 def is_mp3_audio(mime_type: str | None, file_name: str | None) -> bool:

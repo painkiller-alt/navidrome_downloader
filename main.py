@@ -10,6 +10,8 @@ import asyncio
 import logging
 import sys
 import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,17 +19,30 @@ import httpx
 
 from config import ConfigError, Settings, load_settings
 from ftp_upload import FtpUploadError, upload_track
-from naming import InvalidTrackName, build_track_name, is_mp3_audio
+from metadata import read_artist_title
+from naming import (
+    InvalidTrackName,
+    build_from_artist_title,
+    build_track_name,
+    is_mp3_audio,
+)
 from navidrome import NavidromeScanError, trigger_scan
 
 logger = logging.getLogger(__name__)
 
 HELP_TEXT = (
     "Пришли MP3-файл (до 20 МБ).\n"
-    "Имя будет «Исполнитель - Название.mp3» — берётся из подписи к файлу, "
-    "а если её нет, из исходного имени файла.\n"
-    "Пример подписи: Artist - Track Name"
+    "Исполнитель и название возьмутся из тегов файла.\n"
+    "Если тегов нет — попрошу написать «Исполнитель - Название» сообщением."
 )
+
+ASK_NAME_TEXT = (
+    "Не смог достать исполнителя и название из тегов файла.\n"
+    "Напиши название сообщением в формате: Исполнитель - Название"
+)
+
+PENDING_TTL_SECONDS = 30 * 60
+
 
 class TelegramError(RuntimeError):
     """Ошибка Telegram Bot API."""
@@ -151,17 +166,177 @@ async def _delayed_scan(
     await tg.send_message(chat_id, f"Navidrome: скан библиотеки запущен ({remote_name}).")
 
 
+@dataclass
+class PendingTrack:
+    file_id: str
+    created_at: float
+
+
 class BotApp:
     def __init__(self, tg: TelegramClient, settings: Settings) -> None:
         self.tg = tg
         self.settings = settings
         self._semaphore = asyncio.Semaphore(2)
         self._tasks: set[asyncio.Task[None]] = set()
+        self._pending: dict[int, PendingTrack] = {}
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def _prune_pending(self) -> None:
+        now = time.monotonic()
+        for chat_id, pending in list(self._pending.items()):
+            if now - pending.created_at > PENDING_TTL_SECONDS:
+                del self._pending[chat_id]
+
+    async def _after_upload(
+        self, chat_id: int, status_id: int, remote_name: str, size: int
+    ) -> None:
+        await self.tg.edit_message(
+            chat_id, status_id, f"✅ Загружено: {remote_name} ({_format_size(size)})"
+        )
+        if not self.settings.navidrome_scan_enabled:
+            return
+        if self.settings.navidrome_scan_delay > 0:
+            await self.tg.send_message(
+                chat_id,
+                f"Navidrome: скан запущу через {self.settings.navidrome_scan_delay} с "
+                "(чтобы rclone увидел новый файл).",
+            )
+        self._spawn(_delayed_scan(self.tg, self.settings, chat_id, remote_name))
+
+    async def _download_and_upload(
+        self, chat_id: int, status_id: int, file_id: str, remote_name: str
+    ) -> int:
+        with tempfile.TemporaryDirectory(prefix="navidrome_dl_") as tmp_dir:
+            local_path = Path(tmp_dir) / remote_name
+            size = await self.tg.download_file(
+                file_id, local_path, self.settings.max_file_size
+            )
+            if size == 0:
+                await self.tg.edit_message(
+                    chat_id, status_id, "Не удалось скачать файл из Telegram (пустой файл)."
+                )
+                return 0
+            await self.tg.edit_message(chat_id, status_id, f"Заливаю на FTP «{remote_name}»…")
+            await upload_track(self.settings, local_path, remote_name)
+        return size
+
+    async def _handle_audio(
+        self,
+        chat_id: int,
+        file_id: str,
+        file_size: int | None,
+        file_name: str | None,
+        mime_type: str | None,
+        caption: str | None,
+    ) -> None:
+        self._pending.pop(chat_id, None)
+
+        if not is_mp3_audio(mime_type, file_name):
+            await self.tg.send_message(chat_id, "Нужен именно MP3-файл.")
+            return
+        if file_size is not None and file_size > self.settings.max_file_size:
+            await self.tg.send_message(
+                chat_id,
+                f"Файл слишком большой ({_format_size(file_size)}). "
+                f"Telegram отдаёт ботам файлы до {_format_size(self.settings.max_file_size)}.",
+            )
+            return
+
+        status_id = await self.tg.send_message(chat_id, "Скачиваю файл…")
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="navidrome_inspect_") as tmp_dir:
+                inspect_path = Path(tmp_dir) / "track.mp3"
+                size = await self.tg.download_file(
+                    file_id, inspect_path, self.settings.max_file_size
+                )
+                if size == 0:
+                    await self.tg.edit_message(
+                        chat_id, status_id, "Не удалось скачать файл из Telegram (пустой файл)."
+                    )
+                    return
+
+                remote_name: str | None = None
+                tag_pair = read_artist_title(inspect_path)
+                if tag_pair is not None:
+                    try:
+                        remote_name = build_from_artist_title(*tag_pair)
+                    except InvalidTrackName:
+                        remote_name = None
+                if remote_name is None and caption:
+                    try:
+                        remote_name = build_track_name(caption, None)
+                    except InvalidTrackName:
+                        remote_name = None
+
+                if remote_name is None:
+                    self._pending[chat_id] = PendingTrack(
+                        file_id=file_id, created_at=time.monotonic()
+                    )
+                    await self.tg.edit_message(chat_id, status_id, ASK_NAME_TEXT)
+                    return
+
+                local_path = Path(tmp_dir) / remote_name
+                inspect_path.rename(local_path)
+                await self.tg.edit_message(
+                    chat_id, status_id, f"Заливаю на FTP «{remote_name}»…"
+                )
+                await upload_track(self.settings, local_path, remote_name)
+        except FtpUploadError as exc:
+            logger.exception("Ошибка загрузки на FTP")
+            await self.tg.edit_message(chat_id, status_id, f"❌ Не удалось залить на FTP: {exc}")
+            return
+        except TelegramError as exc:
+            logger.exception("Ошибка Telegram API")
+            await self.tg.edit_message(chat_id, status_id, f"❌ Ошибка Telegram: {exc}")
+            return
+
+        await self._after_upload(chat_id, status_id, remote_name, size)
+
+    async def _handle_name_reply(
+        self, chat_id: int, user_id: int, text: str
+    ) -> None:
+        self._prune_pending()
+        pending = self._pending.get(chat_id)
+        if pending is None:
+            await self.tg.send_message(
+                chat_id, "Пришли MP3-файл как аудио или документ. /help — подсказка."
+            )
+            return
+        if not self.settings.is_allowed(user_id):
+            await self.tg.send_message(chat_id, "У тебя нет доступа к этому боту.")
+            return
+        try:
+            remote_name = build_track_name(text, None)
+        except InvalidTrackName:
+            await self.tg.send_message(
+                chat_id, "Не понял название. Напиши в формате: Исполнитель - Название"
+            )
+            return
+
+        self._pending.pop(chat_id, None)
+        status_id = await self.tg.send_message(chat_id, f"Скачиваю «{remote_name}»…")
+        async with self._semaphore:
+            try:
+                size = await self._download_and_upload(
+                    chat_id, status_id, pending.file_id, remote_name
+                )
+            except FtpUploadError as exc:
+                logger.exception("Ошибка загрузки на FTP")
+                await self.tg.edit_message(
+                    chat_id, status_id, f"❌ Не удалось залить на FTP: {exc}"
+                )
+                return
+            except TelegramError as exc:
+                logger.exception("Ошибка Telegram API")
+                await self.tg.edit_message(chat_id, status_id, f"❌ Ошибка Telegram: {exc}")
+                return
+        if size:
+            await self._after_upload(chat_id, status_id, remote_name, size)
 
     async def _handle_update(self, update: dict[str, Any]) -> None:
         message = update.get("message")
@@ -183,13 +358,13 @@ class BotApp:
             greeting = "Привет! " if command == "/start" else ""
             await self.tg.send_message(chat_id, greeting + HELP_TEXT)
             return
+        if command is not None:
+            return
 
         media = _extract_audio(message)
         if media is None:
-            if command is None:
-                await self.tg.send_message(
-                    chat_id, "Пришли MP3-файл как аудио или документ. /help — подсказка."
-                )
+            if text.strip():
+                await self._handle_name_reply(chat_id, int(user_id), text)
             return
 
         if not self.settings.is_allowed(int(user_id)):
@@ -200,65 +375,16 @@ class BotApp:
         file_id, file_size, file_name, mime_type = media
         if not file_id:
             return
-        if not is_mp3_audio(mime_type, file_name):
-            await self.tg.send_message(chat_id, "Нужен именно MP3-файл.")
-            return
-        if file_size is not None and file_size > self.settings.max_file_size:
-            await self.tg.send_message(
-                chat_id,
-                f"Файл слишком большой ({_format_size(file_size)}). "
-                f"Telegram отдаёт ботам файлы до {_format_size(self.settings.max_file_size)}.",
-            )
-            return
-
-        try:
-            remote_name = build_track_name(message.get("caption"), file_name)
-        except InvalidTrackName as exc:
-            await self.tg.send_message(chat_id, str(exc))
-            return
-
-        status_id = await self.tg.send_message(chat_id, f"Скачиваю «{remote_name}»…")
 
         async with self._semaphore:
-            try:
-                with tempfile.TemporaryDirectory(prefix="navidrome_dl_") as tmp_dir:
-                    local_path = Path(tmp_dir) / remote_name
-                    actual_size = await self.tg.download_file(
-                        file_id, local_path, self.settings.max_file_size
-                    )
-                    if actual_size == 0:
-                        await self.tg.edit_message(
-                            chat_id, status_id, "Не удалось скачать файл из Telegram (пустой файл)."
-                        )
-                        return
-
-                    await self.tg.edit_message(
-                        chat_id, status_id, f"Заливаю на FTP «{remote_name}»…"
-                    )
-                    await upload_track(self.settings, local_path, remote_name)
-            except FtpUploadError as exc:
-                logger.exception("Ошибка загрузки на FTP")
-                await self.tg.edit_message(chat_id, status_id, f"❌ Не удалось залить на FTP: {exc}")
-                return
-            except TelegramError as exc:
-                logger.exception("Ошибка Telegram API")
-                await self.tg.edit_message(chat_id, status_id, f"❌ Ошибка Telegram: {exc}")
-                return
-
-        await self.tg.edit_message(
-            chat_id,
-            status_id,
-            f"✅ Загружено: {remote_name} ({_format_size(actual_size)})",
-        )
-
-        if self.settings.navidrome_scan_enabled:
-            if self.settings.navidrome_scan_delay > 0:
-                await self.tg.send_message(
-                    chat_id,
-                    f"Navidrome: скан запущу через {self.settings.navidrome_scan_delay} с "
-                    "(чтобы rclone увидел новый файл).",
-                )
-            self._spawn(_delayed_scan(self.tg, self.settings, chat_id, remote_name))
+            await self._handle_audio(
+                chat_id,
+                file_id,
+                file_size,
+                file_name,
+                mime_type,
+                message.get("caption"),
+            )
 
     async def run(self) -> None:
         offset: int | None = None

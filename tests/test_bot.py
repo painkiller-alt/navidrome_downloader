@@ -1,10 +1,26 @@
 import asyncio
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from mutagen.id3 import ID3, TIT2, TPE1
+
 from config import Settings
-from main import BotApp
+from main import ASK_NAME_TEXT, BotApp
+
+MP3_FRAME = b"\xff\xfb\x90\x00" + b"\x00" * 413
+
+
+def make_tagged_mp3(artist="Tag Artist", title="Tag Title") -> bytes:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "tagged.mp3"
+        path.write_bytes(MP3_FRAME * 10)
+        tag = ID3()
+        tag.add(TPE1(encoding=3, text=artist))
+        tag.add(TIT2(encoding=3, text=title))
+        tag.save(path)
+        return path.read_bytes()
 
 
 def make_settings(**overrides):
@@ -58,6 +74,9 @@ def make_update(user_id=42, **message):
     return {"update_id": 1, "message": base}
 
 
+AUDIO = {"file_id": "f", "file_name": "x.mp3", "mime_type": "audio/mpeg"}
+
+
 class BotAppTest(unittest.IsolatedAsyncioTestCase):
     async def test_id_command(self):
         tg = FakeTelegram()
@@ -85,22 +104,28 @@ class BotAppTest(unittest.IsolatedAsyncioTestCase):
         await app._handle_update(update)
         self.assertIn("MP3", tg.messages[0][2])
 
-    async def test_invalid_name(self):
-        tg = FakeTelegram()
+    async def test_upload_uses_id3_tags_without_caption(self):
+        tg = FakeTelegram(make_tagged_mp3("Tag Artist", "Tag Title"))
         app = BotApp(tg, make_settings())
-        update = make_update(
-            document={"file_id": "f", "file_name": "track.mp3", "mime_type": "audio/mpeg"},
-        )
-        await app._handle_update(update)
-        self.assertIn("Исполнитель - Название", tg.messages[0][2])
+        update = make_update(audio={**AUDIO, "file_name": "random.mp3"})
+        with patch("main.upload_track", new=AsyncMock()) as upload:
+            await app._handle_update(update)
+        upload.assert_awaited_once()
+        self.assertEqual(upload.await_args.args[2], "Tag Artist - Tag Title.mp3")
+        self.assertIn("Загружено", tg.messages[-1][2])
 
-    async def test_upload_success(self):
+    async def test_tags_ignore_caption(self):
+        tg = FakeTelegram(make_tagged_mp3("Tag Artist", "Tag Title"))
+        app = BotApp(tg, make_settings())
+        update = make_update(audio=AUDIO, caption="Wrong - Caption")
+        with patch("main.upload_track", new=AsyncMock()) as upload:
+            await app._handle_update(update)
+        self.assertEqual(upload.await_args.args[2], "Tag Artist - Tag Title.mp3")
+
+    async def test_caption_used_when_no_tags(self):
         tg = FakeTelegram()
         app = BotApp(tg, make_settings())
-        update = make_update(
-            caption="Artist - Title",
-            audio={"file_id": "f", "file_name": "x.mp3", "mime_type": "audio/mpeg"},
-        )
+        update = make_update(audio=AUDIO, caption="Artist - Title")
         with patch("main.upload_track", new=AsyncMock()) as upload:
             await app._handle_update(update)
         upload.assert_awaited_once()
@@ -108,15 +133,48 @@ class BotAppTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[2], "Artist - Title.mp3")
         self.assertEqual(Path(args[1]).name, "Artist - Title.mp3")
         self.assertIn("Загружено", tg.messages[-1][2])
-        self.assertIn("Artist - Title.mp3", tg.messages[-1][2])
+
+    async def test_asks_name_when_no_tags_and_no_caption(self):
+        tg = FakeTelegram()
+        app = BotApp(tg, make_settings())
+        with patch("main.upload_track", new=AsyncMock()) as upload:
+            await app._handle_update(make_update(audio=AUDIO))
+        upload.assert_not_awaited()
+        self.assertEqual(tg.messages[-1][2], ASK_NAME_TEXT)
+        self.assertIn(100, app._pending)
+
+    async def test_invalid_caption_asks_name(self):
+        tg = FakeTelegram()
+        app = BotApp(tg, make_settings())
+        with patch("main.upload_track", new=AsyncMock()):
+            await app._handle_update(make_update(audio=AUDIO, caption="просто подпись"))
+        self.assertEqual(tg.messages[-1][2], ASK_NAME_TEXT)
+
+    async def test_name_reply_uploads_pending_track(self):
+        tg = FakeTelegram()
+        app = BotApp(tg, make_settings())
+        with patch("main.upload_track", new=AsyncMock()) as upload:
+            await app._handle_update(make_update(audio=AUDIO))
+            await app._handle_update(make_update(text="New Artist - New Track"))
+        upload.assert_awaited_once()
+        self.assertEqual(upload.await_args.args[2], "New Artist - New Track.mp3")
+        self.assertIn("Загружено", tg.messages[-1][2])
+        self.assertNotIn(100, app._pending)
+
+    async def test_invalid_name_reply_asks_again(self):
+        tg = FakeTelegram()
+        app = BotApp(tg, make_settings())
+        with patch("main.upload_track", new=AsyncMock()) as upload:
+            await app._handle_update(make_update(audio=AUDIO))
+            await app._handle_update(make_update(text="без разделителя"))
+        upload.assert_not_awaited()
+        self.assertIn("Исполнитель - Название", tg.messages[-1][2])
+        self.assertIn(100, app._pending)
 
     async def test_scan_spawned_after_delay(self):
         tg = FakeTelegram()
         app = BotApp(tg, make_settings(navidrome_scan_enabled=True, navidrome_scan_delay=0))
-        update = make_update(
-            caption="Artist - Title",
-            audio={"file_id": "f", "file_name": "x.mp3", "mime_type": "audio/mpeg"},
-        )
+        update = make_update(audio=AUDIO, caption="Artist - Title")
         with (
             patch("main.upload_track", new=AsyncMock()),
             patch("main.trigger_scan", new=AsyncMock()) as scan,
