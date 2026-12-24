@@ -66,6 +66,7 @@ class Settings:
     navidrome_user: str
     navidrome_password: str
     navidrome_scan_enabled: bool
+    navidrome_scan_delay: int = 65
     max_file_size: int = MAX_TELEGRAM_FILE_SIZE
 
     def is_allowed(self, user_id: int) -> bool:
@@ -104,4 +105,5 @@ def load_settings() -> Settings:
         navidrome_user=navidrome_user,
         navidrome_password=navidrome_password,
         navidrome_scan_enabled=scan_enabled,
+        navidrome_scan_delay=max(0, _parse_int("NAVIDROME_SCAN_DELAY", 65)),
     )

@@ -9,9 +9,12 @@ User=navidrome-bot
 Group=navidrome-bot
 WorkingDirectory=/opt/navidrome_downloader
 EnvironmentFile=/opt/navidrome_downloader/.env
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/navidrome_downloader/.venv/bin/python /opt/navidrome_downloader/main.py
 Restart=always
 RestartSec=5
+MemoryHigh=64M
+MemoryMax=96M
 NoNewPrivileges=true
 PrivateTmp=true
 
