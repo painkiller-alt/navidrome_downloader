@@ -48,6 +48,18 @@ journalctl -u navidrome-downloader -f
 
 Файл `.env` должен быть доступен пользователю `navidrome-bot` (например, `chown root:navidrome-bot .env && chmod 640 .env`).
 
+## Если сервер не видит api.telegram.org
+
+На некоторых серверах IP из DNS заблокирован, а другие IP Telegram доступны.
+Поможет запись в `/etc/hosts`, например:
+
+```
+149.154.167.220 api.telegram.org
+```
+
+Если бот перестанет подключаться — проверьте `curl -4 -I https://api.telegram.org/`
+и при необходимости замените IP.
+
 ## Ограничения
 
 - Обычный Telegram Bot API отдаёт ботам файлы только до 20 МБ. FLAC и крупные MP3 не пройдут.
